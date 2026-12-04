@@ -1,10 +1,6 @@
 use crate::services::clock::SessionType;
 
-pub fn render_art(session_type: &SessionType) {
-    match session_type {
-        SessionType::SESSION => {
-            println!(
-                r#"
+const SESSION_ART: &str = r#"
  ______________
 ||            ||
 ||            ||
@@ -16,19 +12,22 @@ pub fn render_art(session_type: &SessionType) {
   \\############\\      |､  ~ヽ   
    \      ____    \     じしf_,)〳
     \_____\___\____\
-"#
-            );
-        }
+"#;
 
-        SessionType::BREAK => {
-            println!(
-                r#"
+const BREAK_ART: &str = r#"
         /| ､      
 Zzz~   (~､ ~ 7    
         |､  ~ヽ   
         じしf_,)〳
-"#
-            );
-        }
+"#;
+
+pub fn art_for(session_type: SessionType) -> &'static str {
+    match session_type {
+        SessionType::Session => SESSION_ART,
+        SessionType::Break => BREAK_ART,
     }
+}
+
+pub fn render_art(session_type: SessionType) {
+    println!("{}", art_for(session_type));
 }

@@ -1,119 +1,119 @@
-use crate::db::db::SessionInfo;
-use crate::services::ascii_art::render_art;
-use crate::services::num_to_ascii::get_ascii;
-use notify_rust::Notification;
 use std::thread;
 use std::time::Duration;
 
+use notify_rust::Notification;
+
+use crate::services::ascii_art::render_art;
+use crate::services::num_to_ascii::digit_art;
+
+const CLEAR_SCREEN: &str = "\x1B[2J\x1B[1;1H";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionType {
-    BREAK,
-    SESSION,
+    Break,
+    Session,
 }
 
-pub struct Clock<'a> {
-    pub session_info: &'a SessionInfo,
-    pub session_time: i32,
-    pub break_time: i32,
-    pub is_minimal: &'a bool,
+pub struct Clock {
+    session_name: String,
+    session_duration: Duration,
+    break_duration: Duration,
+    is_minimal: bool,
 }
 
-impl<'a> Clock<'a> {
+impl Clock {
     pub fn new(
-        session_info: &'a SessionInfo,
-        session_time: i32,
-        break_time: i32,
-        is_minimal: &'a bool,
+        session_name: impl Into<String>,
+        session_duration: Duration,
+        break_duration: Duration,
+        is_minimal: bool,
     ) -> Self {
-        Clock {
-            session_info,
-            session_time,
-            break_time,
+        Self {
+            session_name: session_name.into(),
+            session_duration,
+            break_duration,
             is_minimal,
         }
     }
 
-    fn render_clock(&self, disp_min: i32, disp_sec: i32) {
-        let disp_min_tens = (disp_min / 10) % 10;
-        let disp_min_ones = disp_min % 10;
-        let disp_sec_tens = (disp_sec / 10) % 10;
-        let disp_sec_ones = disp_sec % 10;
-
-        let ascii_min_tens = get_ascii(disp_min_tens);
-        let ascii_min_ones = get_ascii(disp_min_ones);
-        let ascii_sec_tens = get_ascii(disp_sec_tens);
-        let ascii_sec_ones = get_ascii(disp_sec_ones);
-
-        let ascii_min_tens_lines: Vec<&str> = ascii_min_tens.lines().collect();
-        let ascii_min_ones_lines: Vec<&str> = ascii_min_ones.lines().collect();
-        let ascii_sec_tens_lines: Vec<&str> = ascii_sec_tens.lines().collect();
-        let ascii_sec_ones_lines: Vec<&str> = ascii_sec_ones.lines().collect();
-        println!();
-        for i in 1..ascii_min_tens_lines.len() {
-            println!(
-                "{}  {}      :     {}  {}",
-                ascii_min_tens_lines[i],
-                ascii_min_ones_lines[i],
-                ascii_sec_tens_lines[i],
-                ascii_sec_ones_lines[i],
-            )
-        }
-    }
-
-    pub fn countdown(&self, session_type: SessionType, session_counter: i32) {
-        let mut sec = match session_type {
-            SessionType::SESSION => self.session_time * 60,
-            SessionType::BREAK => self.break_time * 60,
+    pub fn countdown(&self, session_type: SessionType, completed_sessions: u32) {
+        let total_secs = match session_type {
+            SessionType::Session => self.session_duration.as_secs(),
+            SessionType::Break => self.break_duration.as_secs(),
         };
 
-        while sec != 0 {
-            print!("\x1B[2J\x1B[1;1H"); // used to clear the terminal screen
-            let disp_min = sec / 60;
-            let disp_sec = sec % 60;
+        for remaining in (1..=total_secs).rev() {
+            print!("{CLEAR_SCREEN}");
+            let minutes = remaining / 60;
+            let seconds = remaining % 60;
 
-            println!("Currently working on : {}", self.session_info.name);
-
-            self.render_clock(disp_min, disp_sec);
+            println!("Currently working on : {}", self.session_name);
+            Self::render_clock(minutes, seconds);
             println!();
+
             if !self.is_minimal {
-                render_art(&session_type);
+                render_art(session_type);
             }
 
-            println!("{} session(s) so far...", session_counter);
+            println!("{completed_sessions} session(s) so far...");
             thread::sleep(Duration::from_secs(1));
-            sec -= 1;
         }
-        print!("\x1B[2J\x1B[1;1H"); // used to clear the terminal screen
-        self.render_clock(00, 00);
-        match session_type {
-            SessionType::BREAK => {
-                let notification = Notification::new()
-                    .summary("Break ended")
-                    .body("Your break has ended get back to work")
-                    .show();
-                match notification {
-                    Ok(_) => {
-                        println!("Send a notification");
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to send a notification: {e}");
-                    }
-                }
-            }
-            SessionType::SESSION => {
-                let notification = Notification::new()
-                    .summary("Session ended")
-                    .body("Your session has ended, take a break")
-                    .show();
 
-                match notification {
-                    Ok(_) => {
-                        println!("Send a notification");
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to send a notification: {e}");
-                    }
-                }
-            }
+        print!("{CLEAR_SCREEN}");
+        Self::render_clock(0, 0);
+        notify_completion(session_type);
+    }
+
+    fn render_clock(minutes: u64, seconds: u64) {
+        println!();
+        for line in format_clock_lines(minutes, seconds) {
+            println!("{line}");
         }
+    }
+}
+
+pub fn format_clock_lines(minutes: u64, seconds: u64) -> [String; 5] {
+    let min_tens = digit_art((minutes / 10) % 10);
+    let min_ones = digit_art(minutes % 10);
+    let sec_tens = digit_art((seconds / 10) % 10);
+    let sec_ones = digit_art(seconds % 10);
+
+    std::array::from_fn(|row| {
+        format!(
+            "{}  {}      :     {}  {}",
+            min_tens[row], min_ones[row], sec_tens[row], sec_ones[row]
+        )
+    })
+}
+
+fn notify_completion(session_type: SessionType) {
+    let (summary, body) = match session_type {
+        SessionType::Break => ("Break ended", "Your break has ended get back to work"),
+        SessionType::Session => ("Session ended", "Your session has ended, take a break"),
+    };
+
+    match Notification::new().summary(summary).body(body).show() {
+        Ok(_) => println!("Sent notification"),
+        Err(err) => eprintln!("Failed to send notification: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_clock_lines_renders_zero_zero() {
+        let lines = format_clock_lines(0, 0);
+        assert_eq!(lines[0], " 0000    0000       :      0000    0000 ");
+        assert_eq!(lines[1], "00  00  00  00      :     00  00  00  00");
+        assert_eq!(lines[4], " 0000    0000       :      0000    0000 ");
+    }
+
+    #[test]
+    fn format_clock_lines_renders_25_09() {
+        let lines = format_clock_lines(25, 9);
+        assert_eq!(lines[0], " 2222   55555       :      0000    9999 ");
+        assert_eq!(lines[4], "222222  55555       :      0000    9999 ");
     }
 }

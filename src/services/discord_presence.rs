@@ -1,41 +1,35 @@
 use discord_rich_presence::{activity::Activity, DiscordIpc, DiscordIpcClient};
 
-pub struct DiscordPresence<'a> {
+pub struct DiscordPresence {
     client: DiscordIpcClient,
-    state: &'a str,
-    details: &'a str,
     connected: bool,
 }
-impl<'a> DiscordPresence<'a> {
-    pub fn new(client_id: String, state: &'a str, details: &'a str) -> Self {
-        let mut client = DiscordIpcClient::new(&client_id);
+
+impl DiscordPresence {
+    /// Connects to the local Discord IPC socket; logs and degrades gracefully on failure.
+    pub fn connect(client_id: &str) -> Self {
+        let mut client = DiscordIpcClient::new(client_id);
         let connected = match client.connect() {
-            Ok(_) => true,
-            Err(e) => {
-                eprintln!("Failed to connect to Discord: {}", e);
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("Failed to connect to Discord: {err}");
                 false
             }
         };
-        DiscordPresence {
-            client,
-            state,
-            details,
-            connected,
-        }
+
+        Self { client, connected }
     }
-    pub fn update_activity(self: &mut Self) -> Result<(), Box<dyn std::error::Error>> {
+
+    /// Updates Discord Rich Presence activity if connected; logs and disables on failure.
+    pub fn update_activity(&mut self, state: &str, details: &str) {
         if !self.connected {
-            return Ok(()); // Skip updating activity if not connected
+            return;
         }
 
-        let payload = Activity::new().state(self.state).details(self.details);
-        match self.client.set_activity(payload) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                eprintln!("Failed to update Discord activity: {}", e);
-                self.connected = false; // Mark as disconnected on error
-                Ok(()) // Return Ok to prevent program from crashing
-            }
+        let payload = Activity::new().state(state).details(details);
+        if let Err(err) = self.client.set_activity(payload) {
+            eprintln!("Failed to update Discord activity: {err}");
+            self.connected = false;
         }
     }
 }
