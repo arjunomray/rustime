@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-use notify_rust::Notification;
-
 use crate::services::num_to_ascii::digit_art;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,20 +112,6 @@ pub fn format_clock_lines(minutes: u64, seconds: u64) -> [String; 5] {
             min_tens[row], min_ones[row], sec_tens[row], sec_ones[row]
         )
     })
-}
-
-pub fn notify_completion(session_type: SessionType) -> Result<(), String> {
-    let (summary, body) = match session_type {
-        SessionType::Break => ("Break ended", "Your break has ended get back to work"),
-        SessionType::Session => ("Session ended", "Your session has ended, take a break"),
-    };
-
-    Notification::new()
-        .summary(summary)
-        .body(body)
-        .show()
-        .map(|_| ())
-        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ const DISCORD_CLIENT_ID: &str = "1419366249745350666";
 pub enum AppError {
     Db(DbError),
     Io(io::Error),
+    SessionNotFound(String),
 }
 
 impl fmt::Display for AppError {
@@ -22,6 +23,7 @@ impl fmt::Display for AppError {
         match self {
             Self::Db(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::SessionNotFound(name) => write!(f, "session '{name}' was not found"),
         }
     }
 }
@@ -31,6 +33,7 @@ impl Error for AppError {
         match self {
             Self::Db(err) => Some(err),
             Self::Io(err) => Some(err),
+            Self::SessionNotFound(_) => None,
         }
     }
 }
@@ -91,13 +94,22 @@ pub fn resolve_startup<R: SessionRepository>(
         return Ok(StartupAction::Exit);
     }
 
+    if let Some(delete_name) = &args.delete_session {
+        delete_named_session(repo, delete_name, writer)?;
+        return Ok(StartupAction::Exit);
+    }
+
     if let Some(new_session_name) = &args.new_session {
-        let session = repo.create_session(new_session_name)?;
+        let session = repo.create_session(
+            new_session_name,
+            args.default_session_minutes(),
+            args.default_break_minutes(),
+        )?;
         return Ok(StartupAction::OpenSession(session));
     }
 
     if let Some(session_title) = &args.session_title {
-        return handle_specified_session(repo, session_title, reader, writer);
+        return handle_specified_session(repo, args, session_title, reader, writer);
     }
 
     Ok(StartupAction::OpenPicker)
@@ -117,9 +129,11 @@ fn list_all_sessions<R: SessionRepository>(
     for (i, session) in sessions.iter().enumerate() {
         writeln!(
             writer,
-            "{}. {} (completed {} times)",
+            "{}. {} ({}m / {}m, completed {} times)",
             i + 1,
             session.name,
+            session.session_minutes,
+            session.break_minutes,
             session.completed_count
         )?;
     }
@@ -127,8 +141,22 @@ fn list_all_sessions<R: SessionRepository>(
     Ok(())
 }
 
+fn delete_named_session<R: SessionRepository>(
+    repo: &R,
+    name: &str,
+    writer: &mut impl Write,
+) -> Result<(), AppError> {
+    let session = repo
+        .get_session_by_name(name)?
+        .ok_or_else(|| AppError::SessionNotFound(name.trim().to_owned()))?;
+    repo.delete_session(session.id)?;
+    writeln!(writer, "Deleted session: {}", session.name)?;
+    Ok(())
+}
+
 fn handle_specified_session<R: SessionRepository>(
     repo: &R,
+    args: &Args,
     name: &str,
     reader: &mut impl BufRead,
     writer: &mut impl Write,
@@ -139,7 +167,11 @@ fn handle_specified_session<R: SessionRepository>(
 
     let prompt = format!("Session '{name}' doesn't exist. Create it? (Y/n): ");
     if prompt_yes_no(&prompt, reader, writer)? {
-        let session = repo.create_session(name)?;
+        let session = repo.create_session(
+            name,
+            args.default_session_minutes(),
+            args.default_break_minutes(),
+        )?;
         Ok(StartupAction::OpenSession(session))
     } else {
         writeln!(writer, "Session creation cancelled")?;
@@ -178,12 +210,14 @@ mod tests {
 
     fn default_args() -> Args {
         Args {
-            session_time: 25,
-            break_time: 5,
+            session_time: None,
+            break_time: None,
             session_title: None,
             minimal_version: false,
+            mute: false,
             list_sessions: false,
             new_session: None,
+            delete_session: None,
         }
     }
 
@@ -203,10 +237,12 @@ mod tests {
     }
 
     #[test]
-    fn new_session_flag_creates_and_opens_session() {
+    fn new_session_flag_creates_with_custom_times_and_opens_session() {
         let db = SqliteDatabase::open_in_memory().unwrap();
         let mut args = default_args();
         args.new_session = Some("coding".to_owned());
+        args.session_time = Some(40);
+        args.break_time = Some(8);
 
         let mut input = Cursor::new(b"");
         let mut output = Vec::new();
@@ -214,8 +250,27 @@ mod tests {
 
         assert!(matches!(
             action,
-            StartupAction::OpenSession(session) if session.name == "coding"
+            StartupAction::OpenSession(session)
+                if session.name == "coding"
+                    && session.session_minutes == 40
+                    && session.break_minutes == 8
         ));
+    }
+
+    #[test]
+    fn delete_session_flag_removes_existing_session() {
+        let db = SqliteDatabase::open_in_memory().unwrap();
+        db.create_session("temp", 25, 5).unwrap();
+
+        let mut args = default_args();
+        args.delete_session = Some("temp".to_owned());
+
+        let mut input = Cursor::new(b"");
+        let mut output = Vec::new();
+        let action = resolve_startup(&db, &args, &mut input, &mut output).unwrap();
+
+        assert_eq!(action, StartupAction::Exit);
+        assert!(db.get_session_by_name("temp").unwrap().is_none());
     }
 
     #[test]

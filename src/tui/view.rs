@@ -7,7 +7,10 @@ use ratatui::{
 };
 
 use crate::services::{art_for, format_clock_lines, SessionType};
-use crate::tui::state::{PhaseState, PickerState, Screen, TimerScreenState, TuiState};
+use crate::tui::state::{
+    FormField, PendingConfirm, PhaseState, PickerMode, PickerState, Screen, SessionForm,
+    TimerScreenState, TuiState,
+};
 
 pub fn render(frame: &mut Frame, state: &TuiState) {
     let outer = Layout::default()
@@ -44,7 +47,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     match &state.screen {
         Screen::SessionPicker(_) => {
             spans.push(Span::styled(
-                "Select or create a session",
+                "Select, create, or edit a session",
                 Style::default().fg(Color::White),
             ));
         }
@@ -81,6 +84,11 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
 
+    if state.muted {
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled("[Muted]", Style::default().fg(Color::Red)));
+    }
+
     if state.discord_connected {
         spans.push(Span::raw("   "));
         spans.push(Span::styled(
@@ -95,10 +103,12 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 fn render_picker(frame: &mut Frame, area: Rect, picker: &PickerState) {
+    let is_form = matches!(picker.mode, PickerMode::Form(_));
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(if picker.creating {
-            vec![Constraint::Min(5), Constraint::Length(3)]
+        .constraints(if is_form {
+            vec![Constraint::Min(5), Constraint::Length(5)]
         } else {
             vec![Constraint::Min(5)]
         })
@@ -106,7 +116,7 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &PickerState) {
 
     let items: Vec<ListItem> = if picker.sessions.is_empty() {
         vec![ListItem::new(Span::styled(
-            "No saved sessions yet. Enter a name below to create one.",
+            "No saved sessions yet. Press [n] to create one.",
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
@@ -115,8 +125,11 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &PickerState) {
             .iter()
             .map(|session| {
                 ListItem::new(format!(
-                    "{} (completed {} times)",
-                    session.name, session.completed_count
+                    "{} ({}m / {}m • completed {} times)",
+                    session.name,
+                    session.session_minutes,
+                    session.break_minutes,
+                    session.completed_count
                 ))
             })
             .collect()
@@ -141,30 +154,84 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &PickerState) {
     }
     frame.render_stateful_widget(list, chunks[0], &mut list_state);
 
-    if picker.creating {
-        let input = Paragraph::new(format!("{}_", picker.new_name))
-            .style(Style::default().fg(Color::Yellow))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" New Session Name (Enter to create, Esc to cancel) "),
-            );
-        frame.render_widget(input, chunks[1]);
+    if let PickerMode::Form(form) = &picker.mode {
+        render_session_form(frame, chunks[1], form);
     }
 }
 
-fn render_timer(frame: &mut Frame, area: Rect, timer_state: &TimerScreenState, is_minimal: bool) {
-    let show_prompt = timer_state.phase_state != PhaseState::Running;
-    let body_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(if show_prompt {
-            vec![Constraint::Min(10), Constraint::Length(3)]
-        } else {
-            vec![Constraint::Min(10)]
-        })
-        .split(area);
+fn render_session_form(frame: &mut Frame, area: Rect, form: &SessionForm) {
+    let title = match form.editing_id {
+        None => " New Session ".to_owned(),
+        Some(_) => format!(" Edit Times for '{}' ", form.name),
+    };
 
-    let main_area = body_chunks[0];
+    let outer_block = Block::default().borders(Borders::ALL).title(title);
+    let inner = outer_block.inner(area);
+    frame.render_widget(outer_block, area);
+
+    let cols = if form.editing_id.is_none() {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(50),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+            ])
+            .split(inner)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(inner)
+    };
+
+    let mut col_idx = 0;
+    if form.editing_id.is_none() {
+        render_form_field(
+            frame,
+            cols[col_idx],
+            " Name ",
+            &form.name,
+            form.active_field == FormField::Name,
+        );
+        col_idx += 1;
+    }
+
+    render_form_field(
+        frame,
+        cols[col_idx],
+        " Focus (min) ",
+        &form.session_minutes,
+        form.active_field == FormField::SessionMinutes,
+    );
+    render_form_field(
+        frame,
+        cols[col_idx + 1],
+        " Break (min) ",
+        &form.break_minutes,
+        form.active_field == FormField::BreakMinutes,
+    );
+}
+
+fn render_form_field(frame: &mut Frame, area: Rect, title: &str, value: &str, active: bool) {
+    let (display, style) = if active {
+        (
+            format!("{value}_"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (value.to_owned(), Style::default().fg(Color::White))
+    };
+
+    let widget = Paragraph::new(display)
+        .style(style)
+        .block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(widget, area);
+}
+
+fn render_timer(frame: &mut Frame, area: Rect, timer_state: &TimerScreenState, is_minimal: bool) {
     let (minutes, seconds) = timer_state.timer.remaining_minutes_and_seconds();
     let clock_color = if timer_state.timer.is_paused() {
         Color::Yellow
@@ -175,11 +242,11 @@ fn render_timer(frame: &mut Frame, area: Rect, timer_state: &TimerScreenState, i
         }
     };
 
-    if !is_minimal && main_area.width >= 80 && main_area.height >= 13 {
+    if !is_minimal && area.width >= 80 && area.height >= 13 {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(42), Constraint::Length(38)])
-            .split(main_area);
+            .split(area);
 
         render_clock_and_gauge(
             frame,
@@ -193,13 +260,13 @@ fn render_timer(frame: &mut Frame, area: Rect, timer_state: &TimerScreenState, i
     } else {
         let art = art_for(timer_state.timer.phase());
         let art_height = art.lines().count() as u16 + 2;
-        let show_art = !is_minimal && main_area.height >= 10 + art_height;
+        let show_art = !is_minimal && area.height >= 10 + art_height;
 
         if show_art {
             let rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Length(10), Constraint::Min(art_height)])
-                .split(main_area);
+                .split(area);
 
             render_clock_and_gauge(
                 frame,
@@ -213,34 +280,13 @@ fn render_timer(frame: &mut Frame, area: Rect, timer_state: &TimerScreenState, i
         } else {
             render_clock_and_gauge(
                 frame,
-                main_area,
+                area,
                 minutes,
                 seconds,
                 timer_state.timer.progress_ratio(),
                 clock_color,
             );
         }
-    }
-
-    if show_prompt {
-        let prompt_text = match timer_state.phase_state {
-            PhaseState::PromptStartSession => {
-                "Start focus session?  [Enter / y] Start   [n / q] Quit"
-            }
-            PhaseState::PromptStartBreak => {
-                "Session complete! Start break?  [Enter / y] Break   [s] Skip break   [n / q] Quit"
-            }
-            PhaseState::Running => "",
-        };
-        let prompt = Paragraph::new(prompt_text)
-            .alignment(Alignment::Center)
-            .style(
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .block(Block::default().borders(Borders::ALL).title(" Ready "));
-        frame.render_widget(prompt, body_chunks[1]);
     }
 }
 
@@ -315,38 +361,104 @@ fn render_art_panel(frame: &mut Frame, area: Rect, phase: SessionType, color: Co
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let hints = match &state.screen {
-        Screen::SessionPicker(picker) if picker.creating => {
-            "Type name  |  [Enter] Create  |  [Esc] Cancel"
-        }
-        Screen::SessionPicker(_) => {
-            "[↑/↓ or j/k] Move  |  [Enter] Select  |  [n] New session  |  [q] Quit"
+    let mute_hint = if state.muted {
+        "[m] Unmute"
+    } else {
+        "[m] Mute"
+    };
+
+    let (title, lead, lead_color, hints): (&str, Option<String>, Color, String) = match &state.screen
+    {
+        Screen::SessionPicker(picker) => match &picker.mode {
+            PickerMode::Form(_) => (
+                "",
+                state.status_message.clone(),
+                Color::Yellow,
+                "Type value | [Tab] Next field | [Enter] Save | [Esc] Cancel".to_owned(),
+            ),
+            PickerMode::ConfirmDelete { name, .. } => (
+                " Confirm Delete ",
+                Some(format!("Delete session '{name}'?")),
+                Color::Red,
+                "[Enter/y] Delete | [n/Esc] Cancel".to_owned(),
+            ),
+            PickerMode::Browse => (
+                "",
+                state.status_message.clone(),
+                Color::Yellow,
+                format!(
+                    "[↑/↓] Move | [Enter] Start | [n] New | [e] Edit | [d] Del | {mute_hint} | [q] Quit"
+                ),
+            ),
+        },
+        Screen::Timer(timer_state) if timer_state.pending_confirm.is_some() => {
+            let confirm_hints = match timer_state.pending_confirm {
+                Some(PendingConfirm::BackToPicker) => "[Enter/y] Go back | [n/Esc] Stay",
+                Some(PendingConfirm::QuitApp) => "[Enter/y] Quit | [n/Esc] Stay",
+                None => "",
+            };
+            (
+                " Warning ",
+                Some("Active session will be abruptly ended!".to_owned()),
+                Color::Red,
+                confirm_hints.to_owned(),
+            )
         }
         Screen::Timer(timer_state) => match timer_state.phase_state {
-            PhaseState::PromptStartSession => "[Enter / y] Start session  |  [n / q] Quit",
-            PhaseState::Running => "[Space / p] Pause/Resume  |  [s] Skip phase  |  [q] Quit",
-            PhaseState::PromptStartBreak => {
-                "[Enter / y] Start break  |  [s] Skip break  |  [n / q] Quit"
-            }
+            PhaseState::PromptStartSession => (
+                " Ready ",
+                Some(
+                    state
+                        .status_message
+                        .clone()
+                        .unwrap_or_else(|| "Start focus session?".to_owned()),
+                ),
+                Color::Yellow,
+                format!("[Enter/y] Start | [b] Sessions | {mute_hint} | [n/q] Quit"),
+            ),
+            PhaseState::Running => (
+                "",
+                state.status_message.clone(),
+                Color::Yellow,
+                format!("[Space/p] Pause | [s] Skip | [b] Sessions | {mute_hint} | [q] Quit"),
+            ),
+            PhaseState::PromptStartBreak => (
+                " Ready ",
+                Some(
+                    state
+                        .status_message
+                        .clone()
+                        .unwrap_or_else(|| "Start break?".to_owned()),
+                ),
+                Color::Yellow,
+                format!("[Enter/y] Break | [s] Skip | [b] Sessions | {mute_hint} | [n/q] Quit"),
+            ),
         },
     };
 
-    let content = match &state.status_message {
+    let content = match lead {
         Some(msg) => Line::from(vec![
             Span::styled(
-                format!("{msg}   "),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                format!("{msg}  "),
+                Style::default().fg(lead_color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(hints, Style::default().fg(Color::DarkGray)),
         ]),
         None => Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray))),
     };
 
+    let block = if title.is_empty() {
+        Block::default().borders(Borders::ALL)
+    } else {
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(lead_color))
+    };
+
     let footer = Paragraph::new(content)
         .alignment(Alignment::Center)
-        .block(Block::default().borders(Borders::ALL));
+        .block(block);
     frame.render_widget(footer, area);
 }
 
@@ -359,6 +471,7 @@ mod tests {
 
     use super::*;
     use crate::db::{Session, SessionRepository, SqliteDatabase};
+    use crate::tui::state::TuiConfig;
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
         let buf = terminal.backend().buffer();
@@ -386,11 +499,10 @@ mod tests {
                 id: 1,
                 name: "rust-study".to_owned(),
                 completed_count: 3,
+                session_minutes: 25,
+                break_minutes: 5,
             },
-            Duration::from_secs(25 * 60),
-            Duration::from_secs(5 * 60),
-            false,
-            false,
+            TuiConfig::default(),
         );
 
         terminal.draw(|frame| render(frame, &state)).unwrap();
@@ -413,16 +525,10 @@ mod tests {
     #[test]
     fn renders_break_graphic_intact() {
         let db = SqliteDatabase::open_in_memory().unwrap();
-        let session = db.create_session("rust-study").unwrap();
-        let mut state = TuiState::with_session(
-            session,
-            Duration::from_secs(1),
-            Duration::from_secs(5 * 60),
-            false,
-            false,
-        );
+        let session = db.create_session("rust-study", 1, 5).unwrap();
+        let mut state = TuiState::with_session(session, TuiConfig::default());
         state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &db);
-        state.tick(Duration::from_secs(1), &db);
+        state.tick(Duration::from_secs(60), &db);
         state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &db);
 
         let backend = TestBackend::new(80, 24);
@@ -437,34 +543,52 @@ mod tests {
     }
 
     #[test]
-    fn renders_session_picker_with_saved_sessions() {
-        let backend = TestBackend::new(80, 24);
+    fn renders_session_picker_with_saved_sessions_and_edit_form() {
+        let backend = TestBackend::new(90, 24);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        let state = TuiState::with_picker(
-            vec![
-                Session {
-                    id: 1,
-                    name: "alpha".to_owned(),
-                    completed_count: 2,
-                },
-                Session {
-                    id: 2,
-                    name: "beta".to_owned(),
-                    completed_count: 0,
-                },
-            ],
-            Duration::from_secs(25 * 60),
-            Duration::from_secs(5 * 60),
-            false,
-            false,
-        );
+        let db = SqliteDatabase::open_in_memory().unwrap();
+        let s1 = db.create_session("alpha", 25, 5).unwrap();
+        let s2 = db.create_session("beta", 40, 10).unwrap();
+
+        let mut state = TuiState::with_picker(vec![s1, s2], TuiConfig::default());
 
         terminal.draw(|frame| render(frame, &state)).unwrap();
         let rendered = buffer_text(&terminal);
 
         assert!(rendered.contains("Saved Sessions"));
-        assert!(rendered.contains("alpha (completed 2 times)"));
-        assert!(rendered.contains("beta (completed 0 times)"));
+        assert!(rendered.contains("alpha (25m / 5m • completed 0 times)"));
+        assert!(rendered.contains("beta (40m / 10m • completed 0 times)"));
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &db);
+        terminal.draw(|frame| render(frame, &state)).unwrap();
+        let edit_rendered = buffer_text(&terminal);
+        assert!(edit_rendered.contains("Edit Times for 'alpha'"));
+        assert!(edit_rendered.contains("Focus (min)"));
+        assert!(edit_rendered.contains("Break (min)"));
+
+        state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &db);
+        state.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &db);
+        terminal.draw(|frame| render(frame, &state)).unwrap();
+        let delete_rendered = buffer_text(&terminal);
+        assert_eq!(delete_rendered.matches("Confirm Delete").count(), 1);
+        assert!(delete_rendered.contains("Delete session 'alpha'?"));
+    }
+
+    #[test]
+    fn renders_abrupt_end_warning_when_returning_from_running_session() {
+        let db = SqliteDatabase::open_in_memory().unwrap();
+        let session = db.create_session("rust-study", 25, 5).unwrap();
+        let mut state = TuiState::with_session(session, TuiConfig::default());
+
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &db);
+        state.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), &db);
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &state)).unwrap();
+        let rendered = buffer_text(&terminal);
+
+        assert!(rendered.contains("Active session will be abruptly ended!"));
     }
 }

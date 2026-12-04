@@ -1,6 +1,6 @@
 [package]
 name = "rustime"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
 authors = ["arjunomray <arjunomray@gmail.com>"]
 description = "A pomodoro time in rust"
@@ -13,8 +13,8 @@ license = "MIT"
 [dependencies]
 clap = { version = "4.5.6", features = ["derive"] }
 dirs = "6.0.0"
-notify-rust = "4.6.0"
 rusqlite = "0.34.0"
 discord-rich-presence = "1.0.0"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
+rodio = "0.23.0"

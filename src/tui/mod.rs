@@ -9,9 +9,9 @@ use ratatui::DefaultTerminal;
 
 use crate::config::Args;
 use crate::db::{Session, SessionRepository};
-use crate::services::{notify_completion, DiscordPresence, SessionType};
+use crate::services::{play_session_end, DiscordPresence, SessionType};
 
-use self::state::{TuiAction, TuiState};
+use self::state::{TuiAction, TuiConfig, TuiState};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -40,26 +40,24 @@ pub fn run_tui<R: SessionRepository>(
     args: &Args,
     discord_presence: &mut DiscordPresence,
 ) -> io::Result<u32> {
+    let config = TuiConfig {
+        session_time_override: args.session_time,
+        break_time_override: args.break_time,
+        default_session_minutes: args.default_session_minutes(),
+        default_break_minutes: args.default_break_minutes(),
+        is_minimal: args.minimal_version,
+        muted: args.mute,
+        discord_connected: discord_presence.is_connected(),
+    };
+
     let mut state = match initial_session {
         Some(session) => {
             let _ = discord_presence.update_activity(&session.name, "Getting ready to work");
-            TuiState::with_session(
-                session,
-                args.session_duration(),
-                args.break_duration(),
-                args.minimal_version,
-                discord_presence.is_connected(),
-            )
+            TuiState::with_session(session, config)
         }
         None => {
             let sessions = repo.list_sessions().map_err(io::Error::other)?;
-            TuiState::with_picker(
-                sessions,
-                args.session_duration(),
-                args.break_duration(),
-                args.minimal_version,
-                discord_presence.is_connected(),
-            )
+            TuiState::with_picker(sessions, config)
         }
     };
 
@@ -88,6 +86,11 @@ pub fn run_tui<R: SessionRepository>(
                             }
                             last_tick = Instant::now();
                         }
+                        TuiAction::ReturnedToPicker => {
+                            let _ = discord_presence
+                                .update_activity("Idle", "Choosing a Pomodoro session");
+                            last_tick = Instant::now();
+                        }
                         TuiAction::Quit | TuiAction::None => {}
                     }
                 }
@@ -99,8 +102,8 @@ pub fn run_tui<R: SessionRepository>(
         last_tick = now;
 
         if let Some(completed_phase) = state.tick(elapsed, repo) {
-            if let Err(err) = notify_completion(completed_phase) {
-                state.status_message = Some(format!("Notification failed: {err}"));
+            if completed_phase == SessionType::Session && !state.muted {
+                play_session_end();
             }
         }
     }
