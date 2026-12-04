@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod db;
 mod services;
+mod tui;
 
 fn main() -> ExitCode {
     match app::run() {

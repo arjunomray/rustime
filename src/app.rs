@@ -6,7 +6,8 @@ use clap::Parser;
 
 use crate::config::Args;
 use crate::db::{DbError, Session, SessionRepository, SqliteDatabase};
-use crate::services::{Clock, DiscordPresence, SessionType};
+use crate::services::DiscordPresence;
+use crate::tui;
 
 const DISCORD_CLIENT_ID: &str = "1419366249745350666";
 
@@ -14,7 +15,6 @@ const DISCORD_CLIENT_ID: &str = "1419366249745350666";
 pub enum AppError {
     Db(DbError),
     Io(io::Error),
-    InvalidSelection(String),
 }
 
 impl fmt::Display for AppError {
@@ -22,7 +22,6 @@ impl fmt::Display for AppError {
         match self {
             Self::Db(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
-            Self::InvalidSelection(input) => write!(f, "invalid selection: '{input}'"),
         }
     }
 }
@@ -32,7 +31,6 @@ impl Error for AppError {
         match self {
             Self::Db(err) => Some(err),
             Self::Io(err) => Some(err),
-            Self::InvalidSelection(_) => None,
         }
     }
 }
@@ -49,6 +47,14 @@ impl From<io::Error> for AppError {
     }
 }
 
+/// Outcome of resolving CLI flags before launching the TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupAction {
+    Exit,
+    OpenPicker,
+    OpenSession(Session),
+}
+
 pub fn run() -> Result<(), AppError> {
     let args = Args::parse();
     let db = SqliteDatabase::open_default()?;
@@ -58,94 +64,43 @@ pub fn run() -> Result<(), AppError> {
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
 
-    let Some(session) = resolve_session(&db, &args, &mut reader, &mut writer)? else {
-        return Ok(());
+    let initial_session = match resolve_startup(&db, &args, &mut reader, &mut writer)? {
+        StartupAction::Exit => return Ok(()),
+        StartupAction::OpenPicker => None,
+        StartupAction::OpenSession(session) => Some(session),
     };
 
+    drop(reader);
+    drop(writer);
+
     let mut discord_presence = DiscordPresence::connect(DISCORD_CLIENT_ID);
-    discord_presence.update_activity(&session.name, "Getting ready to work");
+    let completed = tui::run_tui(&db, initial_session, &args, &mut discord_presence)?;
 
-    let clock = Clock::new(
-        session.name.clone(),
-        args.session_duration(),
-        args.break_duration(),
-        args.minimal_version,
-    );
-
-    run_pomodoro_loop(
-        &db,
-        &session,
-        &mut reader,
-        &mut writer,
-        |phase, completed| {
-            let details = match phase {
-                SessionType::Session => "Focusing",
-                SessionType::Break => "Taking a break",
-            };
-            discord_presence.update_activity(&session.name, details);
-            clock.countdown(phase, completed);
-        },
-    )?;
-
+    println!("Exiting program... worked for {completed} session(s)");
     Ok(())
 }
 
-pub fn resolve_session<R: SessionRepository>(
+pub fn resolve_startup<R: SessionRepository>(
     repo: &R,
     args: &Args,
     reader: &mut impl BufRead,
     writer: &mut impl Write,
-) -> Result<Option<Session>, AppError> {
+) -> Result<StartupAction, AppError> {
     if args.list_sessions {
         list_all_sessions(repo, writer)?;
-        return Ok(None);
+        return Ok(StartupAction::Exit);
     }
 
     if let Some(new_session_name) = &args.new_session {
-        let session = create_new_session(repo, new_session_name, writer)?;
-        return Ok(Some(session));
+        let session = repo.create_session(new_session_name)?;
+        return Ok(StartupAction::OpenSession(session));
     }
 
     if let Some(session_title) = &args.session_title {
         return handle_specified_session(repo, session_title, reader, writer);
     }
 
-    handle_session_selection(repo, reader, writer)
-}
-
-pub fn run_pomodoro_loop<R: SessionRepository>(
-    repo: &R,
-    session: &Session,
-    reader: &mut impl BufRead,
-    writer: &mut impl Write,
-    mut on_phase: impl FnMut(SessionType, u32),
-) -> Result<u32, AppError> {
-    let mut completed = 0;
-
-    loop {
-        if !prompt_yes_no("Start session? (Y/n): ", reader, writer)? {
-            break;
-        }
-
-        on_phase(SessionType::Session, completed);
-        completed += 1;
-
-        if let Err(err) = repo.increment_completed_count(session.id) {
-            eprintln!("Failed to update session count: {err}");
-        }
-
-        if !prompt_yes_no("Start break? (Y/n): ", reader, writer)? {
-            break;
-        }
-
-        on_phase(SessionType::Break, completed);
-    }
-
-    writeln!(
-        writer,
-        "Exiting program... worked for {completed} session(s)"
-    )?;
-    Ok(completed)
+    Ok(StartupAction::OpenPicker)
 }
 
 fn list_all_sessions<R: SessionRepository>(
@@ -172,105 +127,24 @@ fn list_all_sessions<R: SessionRepository>(
     Ok(())
 }
 
-fn create_new_session<R: SessionRepository>(
-    repo: &R,
-    name: &str,
-    writer: &mut impl Write,
-) -> Result<Session, AppError> {
-    let session = repo.create_session(name)?;
-    writeln!(writer, "Created new session: {}", session.name)?;
-    Ok(session)
-}
-
 fn handle_specified_session<R: SessionRepository>(
     repo: &R,
     name: &str,
     reader: &mut impl BufRead,
     writer: &mut impl Write,
-) -> Result<Option<Session>, AppError> {
+) -> Result<StartupAction, AppError> {
     if let Some(session) = repo.get_session_by_name(name)? {
-        writeln!(
-            writer,
-            "Using existing session: {} (completed {} times)",
-            session.name, session.completed_count
-        )?;
-        return Ok(Some(session));
+        return Ok(StartupAction::OpenSession(session));
     }
 
     let prompt = format!("Session '{name}' doesn't exist. Create it? (Y/n): ");
     if prompt_yes_no(&prompt, reader, writer)? {
-        let session = create_new_session(repo, name, writer)?;
-        Ok(Some(session))
+        let session = repo.create_session(name)?;
+        Ok(StartupAction::OpenSession(session))
     } else {
         writeln!(writer, "Session creation cancelled")?;
-        Ok(None)
+        Ok(StartupAction::Exit)
     }
-}
-
-fn handle_session_selection<R: SessionRepository>(
-    repo: &R,
-    reader: &mut impl BufRead,
-    writer: &mut impl Write,
-) -> Result<Option<Session>, AppError> {
-    let mut sessions = repo.list_sessions()?;
-    if sessions.is_empty() {
-        writeln!(writer, "No sessions found. Please create one:")?;
-        let Some(new_name) = prompt_line("Enter session name: ", reader, writer)? else {
-            return Ok(None);
-        };
-        let session = create_new_session(repo, &new_name, writer)?;
-        return Ok(Some(session));
-    }
-
-    writeln!(writer, "Select a session or enter n to create a new one:")?;
-    for (i, session) in sessions.iter().enumerate() {
-        writeln!(
-            writer,
-            "{}. {} (completed {} times)",
-            i + 1,
-            session.name,
-            session.completed_count
-        )?;
-    }
-
-    let Some(selection) = prompt_line("Selection: ", reader, writer)? else {
-        return Ok(None);
-    };
-
-    if selection.eq_ignore_ascii_case("n") {
-        let Some(new_name) = prompt_line("Enter new session name: ", reader, writer)? else {
-            return Ok(None);
-        };
-        let session = create_new_session(repo, &new_name, writer)?;
-        return Ok(Some(session));
-    }
-
-    let index = selection
-        .parse::<usize>()
-        .map_err(|_| AppError::InvalidSelection(selection.clone()))?;
-
-    if index == 0 || index > sessions.len() {
-        return Err(AppError::InvalidSelection(selection));
-    }
-
-    Ok(Some(sessions.swap_remove(index - 1)))
-}
-
-fn prompt_line(
-    prompt: &str,
-    reader: &mut impl BufRead,
-    writer: &mut impl Write,
-) -> io::Result<Option<String>> {
-    write!(writer, "{prompt}")?;
-    writer.flush()?;
-
-    let mut input = String::new();
-    let bytes = reader.read_line(&mut input)?;
-    if bytes == 0 {
-        return Ok(None);
-    }
-
-    Ok(Some(input.trim().to_owned()))
 }
 
 fn prompt_yes_no(
@@ -279,11 +153,15 @@ fn prompt_yes_no(
     writer: &mut impl Write,
 ) -> io::Result<bool> {
     loop {
-        let Some(answer) = prompt_line(prompt, reader, writer)? else {
-            return Ok(false);
-        };
+        write!(writer, "{prompt}")?;
+        writer.flush()?;
 
-        match answer.to_ascii_lowercase().as_str() {
+        let mut input = String::new();
+        if reader.read_line(&mut input)? == 0 {
+            return Ok(false);
+        }
+
+        match input.trim().to_ascii_lowercase().as_str() {
             "y" | "yes" | "" => return Ok(true),
             "n" | "no" => return Ok(false),
             _ => writeln!(writer, "Invalid input.")?,
@@ -310,34 +188,34 @@ mod tests {
     }
 
     #[test]
-    fn list_sessions_prints_empty_message_and_returns_none() {
+    fn list_sessions_prints_empty_message_and_exits() {
         let db = SqliteDatabase::open_in_memory().unwrap();
         let mut args = default_args();
         args.list_sessions = true;
 
         let mut input = Cursor::new(b"");
         let mut output = Vec::new();
-        let result = resolve_session(&db, &args, &mut input, &mut output).unwrap();
+        let action = resolve_startup(&db, &args, &mut input, &mut output).unwrap();
 
-        assert!(result.is_none());
+        assert_eq!(action, StartupAction::Exit);
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("No sessions found"));
     }
 
     #[test]
-    fn new_session_flag_creates_and_returns_session() {
+    fn new_session_flag_creates_and_opens_session() {
         let db = SqliteDatabase::open_in_memory().unwrap();
         let mut args = default_args();
         args.new_session = Some("coding".to_owned());
 
         let mut input = Cursor::new(b"");
         let mut output = Vec::new();
-        let session = resolve_session(&db, &args, &mut input, &mut output)
-            .unwrap()
-            .expect("session should be returned");
+        let action = resolve_startup(&db, &args, &mut input, &mut output).unwrap();
 
-        assert_eq!(session.name, "coding");
-        assert_eq!(session.completed_count, 0);
+        assert!(matches!(
+            action,
+            StartupAction::OpenSession(session) if session.name == "coding"
+        ));
     }
 
     #[test]
@@ -348,68 +226,21 @@ mod tests {
 
         let mut input = Cursor::new(b"n\n");
         let mut output = Vec::new();
-        let result = resolve_session(&db, &args, &mut input, &mut output).unwrap();
+        let action = resolve_startup(&db, &args, &mut input, &mut output).unwrap();
 
-        assert!(result.is_none());
+        assert_eq!(action, StartupAction::Exit);
         assert!(db.get_session_by_name("reading").unwrap().is_none());
     }
 
     #[test]
-    fn interactive_selection_picks_existing_session() {
+    fn default_args_open_tui_picker() {
         let db = SqliteDatabase::open_in_memory().unwrap();
-        db.create_session("alpha").unwrap();
-        db.create_session("beta").unwrap();
-
         let args = default_args();
-        let mut input = Cursor::new(b"2\n");
+
+        let mut input = Cursor::new(b"");
         let mut output = Vec::new();
-        let session = resolve_session(&db, &args, &mut input, &mut output)
-            .unwrap()
-            .expect("session should be selected");
+        let action = resolve_startup(&db, &args, &mut input, &mut output).unwrap();
 
-        assert_eq!(session.name, "beta");
-    }
-
-    #[test]
-    fn interactive_selection_invalid_index_returns_error() {
-        let db = SqliteDatabase::open_in_memory().unwrap();
-        db.create_session("alpha").unwrap();
-
-        let args = default_args();
-        let mut input = Cursor::new(b"5\n");
-        let mut output = Vec::new();
-        let err = resolve_session(&db, &args, &mut input, &mut output).unwrap_err();
-
-        assert!(matches!(err, AppError::InvalidSelection(s) if s == "5"));
-    }
-
-    #[test]
-    fn pomodoro_loop_increments_db_count_and_tracks_phases() {
-        let db = SqliteDatabase::open_in_memory().unwrap();
-        let session = db.create_session("writing").unwrap();
-
-        // Start session (Enter), start break (y), start session (y), decline break (n)
-        let mut input = Cursor::new(b"\ny\ny\nn\n");
-        let mut output = Vec::new();
-        let mut phases = Vec::new();
-
-        let completed =
-            run_pomodoro_loop(&db, &session, &mut input, &mut output, |phase, count| {
-                phases.push((phase, count));
-            })
-            .unwrap();
-
-        assert_eq!(completed, 2);
-        assert_eq!(
-            phases,
-            vec![
-                (SessionType::Session, 0),
-                (SessionType::Break, 1),
-                (SessionType::Session, 1),
-            ]
-        );
-
-        let persisted = db.get_session_by_name("writing").unwrap().unwrap();
-        assert_eq!(persisted.completed_count, 2);
+        assert_eq!(action, StartupAction::OpenPicker);
     }
 }
